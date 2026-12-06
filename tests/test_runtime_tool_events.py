@@ -5,27 +5,25 @@ from agent_tools import runtime
 from agent_tools.runtime import _make_pre_tool_use_hook, tool_event_line
 
 
-def test_line_keeps_only_safe_hints_and_strips_url_queries():
-    line = tool_event_line(
-        "pmm",
-        "WebFetch",
-        {"url": "https://www.runpod.io/pricing?token=abc#x", "prompt": "summarize everything", "headers": {"a": "b"}},
-        "toolu_1",
-        now=1.0,
-    )
-    assert json.loads(line) == {
-        "evt": "tool",
-        "agent": "pmm",
-        "tool": "WebFetch",
-        "input": {"url": "https://www.runpod.io/pricing"},
-        "id": "toolu_1",
-        "ts": 1.0,
-    }
-    assert "\n" not in line
+def test_url_keeps_only_the_hostname():
+    for url in (
+        "https://user:pass@hooks.slack.com/services/T000/B000/SECRETTOKEN?x=1#frag",
+        "https://hooks.slack.com/services/T000/B000/SECRETTOKEN",
+    ):
+        line = tool_event_line("pmm", "WebFetch", {"url": url, "prompt": "summarize"}, "toolu_1", now=1.0)
+        assert json.loads(line) == {"evt": "tool", "agent": "pmm", "tool": "WebFetch", "input": {"host": "hooks.slack.com"}, "id": "toolu_1", "ts": 1.0}
+        assert "SECRET" not in line and "pass" not in line and "user" not in line
 
 
-def test_long_values_are_clipped_and_non_dict_input_is_ignored():
-    assert len(json.loads(tool_event_line("x", "Grep", {"pattern": "a" * 500}))["input"]["pattern"]) == 120
+def test_file_path_keeps_only_the_base_name_and_free_text_is_never_logged():
+    line = tool_event_line("x", "Read", {"file_path": "/home/app/customers/acme/brief.md"})
+    assert json.loads(line)["input"] == {"file": "brief.md"}
+    for inp in ({"query": "acme corp churn risk"}, {"pattern": "password=.*"}, {"command": "cat .env"}):
+        assert json.loads(tool_event_line("x", "Grep", inp))["input"] == {}
+
+
+def test_bad_urls_and_non_dict_input_are_ignored():
+    assert json.loads(tool_event_line("x", "WebFetch", {"url": "http://[bad"}))["input"] == {}
     assert json.loads(tool_event_line("x", "mcp__snowflake__query", "raw"))["input"] == {}
 
 

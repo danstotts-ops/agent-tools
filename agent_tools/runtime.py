@@ -26,6 +26,7 @@ import time
 import traceback
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlsplit
 
 from claude_agent_sdk import (
     AssistantMessage,
@@ -63,10 +64,11 @@ DEFAULT_MAX_TURNS = 12
 
 # Tool-call events: one JSON line on stdout when a tool starts, so a read-only
 # log tail (Marketing Mission Control) can show what the agent is doing now.
-# Only a short hint from a few safe input fields is kept; URLs lose their query
-# and fragment so tokens in links never reach the logs. AGENT_TOOL_EVENTS=0
-# turns it off.
-_HINT_KEYS = ("file_path", "url", "query", "pattern")
+# Logs are an observability sink, so the hint carries no content: a URL is
+# reduced to its hostname (no userinfo, path, query or fragment, since a
+# webhook path or a signed link can hold a secret) and a file path to its
+# base name. Free text such as search queries and grep patterns is never
+# logged. AGENT_TOOL_EVENTS=0 turns it off.
 
 
 def tool_event_line(
@@ -78,13 +80,19 @@ def tool_event_line(
 ) -> str:
     hint: dict[str, str] = {}
     if isinstance(tool_input, dict):
-        for key in _HINT_KEYS:
-            value = tool_input.get(key)
-            if not isinstance(value, str) or not value:
-                continue
-            if key == "url":
-                value = value.split("#", 1)[0].split("?", 1)[0]
-            hint[key] = value[:120]
+        url = tool_input.get("url")
+        if isinstance(url, str) and url:
+            try:
+                host = urlsplit(url).hostname
+            except ValueError:
+                host = None
+            if host:
+                hint["host"] = host[:80]
+        path = tool_input.get("file_path")
+        if isinstance(path, str) and path:
+            base = path.rstrip("/").rsplit("/", 1)[-1]
+            if base:
+                hint["file"] = base[:80]
     return json.dumps(
         {
             "evt": "tool",
