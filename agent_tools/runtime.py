@@ -61,6 +61,61 @@ DEFAULT_MODEL = os.environ.get("AGENT_MODEL", "claude-opus-5")
 DEFAULT_MAX_TURNS = 12
 
 
+# Tool-call events: one JSON line on stdout when a tool starts, so a read-only
+# log tail (Marketing Mission Control) can show what the agent is doing now.
+# Only a short hint from a few safe input fields is kept; URLs lose their query
+# and fragment so tokens in links never reach the logs. AGENT_TOOL_EVENTS=0
+# turns it off.
+_HINT_KEYS = ("file_path", "url", "query", "pattern")
+
+
+def tool_event_line(
+    agent_name: str | None,
+    tool_name: str,
+    tool_input: Any,
+    tool_use_id: str | None = None,
+    now: float | None = None,
+) -> str:
+    hint: dict[str, str] = {}
+    if isinstance(tool_input, dict):
+        for key in _HINT_KEYS:
+            value = tool_input.get(key)
+            if not isinstance(value, str) or not value:
+                continue
+            if key == "url":
+                value = value.split("#", 1)[0].split("?", 1)[0]
+            hint[key] = value[:120]
+    return json.dumps(
+        {
+            "evt": "tool",
+            "agent": agent_name or os.environ.get("AGENT_NAME") or os.environ.get("RAILWAY_SERVICE_NAME") or "agent",
+            "tool": tool_name,
+            "input": hint,
+            "id": tool_use_id,
+            "ts": round(now if now is not None else time.time(), 3),
+        },
+        separators=(",", ":"),
+    )
+
+
+def _make_pre_tool_use_hook(agent_name: str | None):
+    """Build a PreToolUse hook that prints one tool event line. Never blocks or alters the call."""
+
+    async def _hook(input_data, tool_use_id, context):
+        if os.environ.get("AGENT_TOOL_EVENTS", "1") == "0":
+            return {}
+        try:
+            print(
+                tool_event_line(agent_name, str(input_data.get("tool_name", "?")), input_data.get("tool_input"), tool_use_id),
+                flush=True,
+            )
+        except Exception:
+            traceback.print_exc()
+        return {}
+
+    return _hook
+
+
 def _make_post_tool_use_hook(channel_id: str, thread_ts: str):
     """Build a PostToolUse hook closing over the Slack thread.
 
@@ -258,6 +313,7 @@ async def run_ask_async(
         add_dirs=add_dirs,
         disallowed_tools=disallowed_tools,
         hooks={
+            "PreToolUse": [HookMatcher(hooks=[_make_pre_tool_use_hook(agent_name)])],
             "PostToolUse": [
                 HookMatcher(hooks=[_make_post_tool_use_hook(channel_id, thread_ts)])
             ],
