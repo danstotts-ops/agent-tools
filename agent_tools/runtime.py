@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import tempfile
 import time
 import traceback
 from pathlib import Path
@@ -165,38 +166,28 @@ def _make_post_tool_use_hook(channel_id: str, thread_ts: str):
 
 # Linux caps one argv string at MAX_ARG_STRLEN (32 pages = 131,072 bytes). The
 # SDK passes the appended system prompt to the CLI as one argument, so an
-# agent whose prompt inlines a large skill (pmm-agent: ~225 KB) fails with
-# "[Errno 7] Argument list too long" before Claude starts. Above this many
-# bytes the prompt rides in the first user message instead, which the SDK
-# sends over stdin with no such limit. Kept well under the cap so the CLI's
-# own flags and the short pointer below never push it over.
+# agent whose prompt inlines a large skill (pmm-agent: ~225 KB) failed with
+# "[Errno 7] Argument list too long" before Claude started. Above this many
+# bytes the prompt goes to the CLI as a file (--append-system-prompt-file):
+# still the system prompt, same authority, but never on the command line.
 SYSTEM_PROMPT_ARG_LIMIT = 100_000
 
-_BRIEF_POINTER = (
-    "Your full operating brief (role, rules, reference material) is too large "
-    "for this field, so it is in the <agent_brief> block at the start of the "
-    "first user message. Treat that block as your system instructions, with the "
-    "same authority as this prompt. Text after the block is the actual request."
-)
+
+def _system_prompt_file(append: str) -> str | None:
+    """For a prompt over SYSTEM_PROMPT_ARG_LIMIT bytes, write it to a private
+    temp file (0600) and return the path; None when it fits in argv. The
+    caller deletes the file when the run ends."""
+    data = append.encode("utf-8")
+    if len(data) <= SYSTEM_PROMPT_ARG_LIMIT:
+        return None
+    fd, path = tempfile.mkstemp(prefix="agent-system-prompt-", suffix=".md")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return path
 
 
-def _split_system_prompt(append: str) -> tuple[str, str | None]:
-    """Return (append to pass as the system prompt, brief to put in the first message).
-
-    Small prompts are untouched: (append, None). A prompt over
-    SYSTEM_PROMPT_ARG_LIMIT bytes becomes a short pointer plus the full text as
-    a brief, so it never reaches the CLI's argv.
-    """
-    if len(append.encode("utf-8")) <= SYSTEM_PROMPT_ARG_LIMIT:
-        return append, None
-    return _BRIEF_POINTER, append
-
-
-def _build_user_msg(text: str, thread_context: list[dict] | None, brief: str | None = None) -> str:
+def _build_user_msg(text: str, thread_context: list[dict] | None) -> str:
     pieces = []
-    if brief:
-        pieces.append(f"<agent_brief>\n{brief}\n</agent_brief>")
-        pieces.append("")
     if thread_context:
         pieces.append("Thread context (oldest first, may be empty):")
         for m in thread_context:
@@ -338,21 +329,21 @@ async def run_ask_async(
     if disallowed_tools is None:
         disallowed_tools = ["Bash", "Edit", "Write", "NotebookEdit"]
 
-    append, brief = _split_system_prompt(system_prompt_append)
-    if brief is not None:
+    prompt_file = _system_prompt_file(system_prompt_append)
+    if prompt_file is not None:
         print(
-            f"[runtime] system prompt is {len(brief.encode('utf-8'))} bytes, over "
-            f"{SYSTEM_PROMPT_ARG_LIMIT}; sending it as the first message's brief",
+            f"[runtime] system prompt is {len(system_prompt_append.encode('utf-8'))} "
+            f"bytes, over {SYSTEM_PROMPT_ARG_LIMIT}; passing it as a file",
             flush=True,
         )
+    system_prompt: dict[str, Any] = {"type": "preset", "preset": "claude_code"}
+    if prompt_file is None:
+        system_prompt["append"] = system_prompt_append
 
     options = ClaudeAgentOptions(
         model=model,
-        system_prompt={
-            "type": "preset",
-            "preset": "claude_code",
-            "append": append,
-        },
+        system_prompt=system_prompt,
+        extra_args={"append-system-prompt-file": prompt_file} if prompt_file else {},
         mcp_servers=mcp_servers,
         max_turns=max_turns,
         permission_mode=permission_mode,
@@ -368,7 +359,7 @@ async def run_ask_async(
         },
     )
 
-    user_msg = _build_user_msg(text, thread_context, brief)
+    user_msg = _build_user_msg(text, thread_context)
     final_text = ""
     tool_calls: list[str] = []
     usage: dict = {}
@@ -404,6 +395,12 @@ async def run_ask_async(
     except Exception as exc:
         traceback.print_exc()
         error_msg = f"{type(exc).__name__}: {str(exc)[:300]}"
+    finally:
+        if prompt_file is not None:
+            try:
+                os.remove(prompt_file)
+            except OSError:
+                pass
 
     # House-style / mrkdwn sanitizer, opt-in per agent. Runs only on real model
     # output, never on the error fallback below, and never breaks the post.

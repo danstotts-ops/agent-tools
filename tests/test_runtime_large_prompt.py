@@ -3,59 +3,59 @@
 The SDK passes the appended system prompt as a single command-line argument,
 and Linux caps one argument at 131,072 bytes. pmm-agent's prompt (its whole
 skill inlined, ~225 KB) failed every ask with "[Errno 7] Argument list too
-long" (2026-12-06). Above SYSTEM_PROMPT_ARG_LIMIT the runtime now sends the
-prompt as a brief at the top of the first user message, which goes over stdin.
+long" (2026-12-06). Above SYSTEM_PROMPT_ARG_LIMIT the runtime now writes the
+prompt to a private file and passes --append-system-prompt-file: it stays the
+system prompt, with the same authority, and is deleted when the run ends.
 """
 import asyncio
+import os
+import stat
 
 from agent_tools import runtime
-from agent_tools.runtime import (
-    SYSTEM_PROMPT_ARG_LIMIT,
-    _build_user_msg,
-    _split_system_prompt,
-)
+from agent_tools.runtime import SYSTEM_PROMPT_ARG_LIMIT, _system_prompt_file
 
 LINUX_MAX_ARG_STRLEN = 131_072
 
 
-def test_small_prompt_is_untouched():
-    assert _split_system_prompt("be brief") == ("be brief", None)
-    edge = "x" * SYSTEM_PROMPT_ARG_LIMIT
-    assert _split_system_prompt(edge) == (edge, None)
+def test_small_prompt_stays_inline():
+    assert _system_prompt_file("be brief") is None
+    assert _system_prompt_file("x" * SYSTEM_PROMPT_ARG_LIMIT) is None
 
 
-def test_large_prompt_becomes_a_pointer_and_a_brief():
+def test_large_prompt_goes_to_a_private_file():
     big = "skill line\n" * 20_500  # ~225 KB, like pmm-agent
-    append, brief = _split_system_prompt(big)
-    assert brief == big
-    assert "<agent_brief>" in append
-    assert len(append.encode("utf-8")) < 2_000
+    path = _system_prompt_file(big)
+    try:
+        assert path is not None
+        with open(path, encoding="utf-8") as f:
+            assert f.read() == big
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+    finally:
+        os.remove(path)
 
 
 def test_limit_counts_bytes_not_characters():
-    # 40,000 three-byte characters is 120,000 bytes: over the limit.
-    wide = "€" * 40_000
-    assert len(wide) < SYSTEM_PROMPT_ARG_LIMIT
-    assert _split_system_prompt(wide)[1] == wide
+    wide = "€" * 40_000  # 120,000 bytes in 40,000 characters
+    path = _system_prompt_file(wide)
+    assert path is not None
+    os.remove(path)
 
 
 def test_limit_leaves_headroom_under_the_kernel_cap():
     assert SYSTEM_PROMPT_ARG_LIMIT < LINUX_MAX_ARG_STRLEN - 20_000
 
 
-def test_brief_leads_the_first_message_before_context_and_request():
-    msg = _build_user_msg("what's in your queue?", [{"user": "U1", "text": "earlier"}], brief="RULES")
-    assert msg.startswith("<agent_brief>\nRULES\n</agent_brief>")
-    assert msg.index("</agent_brief>") < msg.index("Thread context") < msg.index("User message: what's in your queue?")
-    assert "<agent_brief>" not in _build_user_msg("hi", None)
-
-
-def test_run_ask_keeps_a_large_prompt_out_of_the_cli_args(monkeypatch):
+def _run(monkeypatch, append):
     seen = {}
 
     class FakeClient:
         def __init__(self, options):
-            seen["append"] = options.system_prompt["append"]
+            seen["system_prompt"] = options.system_prompt
+            seen["extra_args"] = dict(options.extra_args)
+            path = options.extra_args.get("append-system-prompt-file")
+            if path:
+                with open(path, encoding="utf-8") as f:
+                    seen["file_text"] = f.read()
 
         async def __aenter__(self):
             return self
@@ -73,17 +73,28 @@ def test_run_ask_keeps_a_large_prompt_out_of_the_cli_args(monkeypatch):
     monkeypatch.setattr(runtime, "ClaudeSDKClient", FakeClient)
     monkeypatch.setattr(runtime, "post_in_thread", lambda *a, **k: {"ts": "1.1"})
     monkeypatch.setattr(runtime, "_emit_cost_telemetry", lambda **k: None)
-
-    big = "competitor note\n" * 15_000  # 240,000 bytes
     asyncio.run(
         runtime.run_ask_async(
             text="what's in your queue?",
             channel_id="C1",
             thread_ts="1.0",
-            system_prompt_append=big,
+            system_prompt_append=append,
             mcp_servers={},
         )
     )
-    assert len(seen["append"].encode("utf-8")) < SYSTEM_PROMPT_ARG_LIMIT
-    assert seen["query"].startswith("<agent_brief>\n" + big)
-    assert "User message: what's in your queue?" in seen["query"]
+    return seen
+
+
+def test_run_ask_passes_a_large_prompt_as_a_file_and_cleans_up(monkeypatch):
+    big = "competitor note\n" * 15_000  # 240,000 bytes
+    seen = _run(monkeypatch, big)
+    assert seen["system_prompt"] == {"type": "preset", "preset": "claude_code"}
+    assert seen["file_text"] == big
+    assert big not in seen["query"]  # the prompt never moves into the user turn
+    assert not os.path.exists(seen["extra_args"]["append-system-prompt-file"])
+
+
+def test_run_ask_keeps_a_small_prompt_inline(monkeypatch):
+    seen = _run(monkeypatch, "be brief")
+    assert seen["system_prompt"]["append"] == "be brief"
+    assert seen["extra_args"] == {}
