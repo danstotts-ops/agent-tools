@@ -163,8 +163,40 @@ def _make_post_tool_use_hook(channel_id: str, thread_ts: str):
     return _hook
 
 
-def _build_user_msg(text: str, thread_context: list[dict] | None) -> str:
+# Linux caps one argv string at MAX_ARG_STRLEN (32 pages = 131,072 bytes). The
+# SDK passes the appended system prompt to the CLI as one argument, so an
+# agent whose prompt inlines a large skill (pmm-agent: ~225 KB) fails with
+# "[Errno 7] Argument list too long" before Claude starts. Above this many
+# bytes the prompt rides in the first user message instead, which the SDK
+# sends over stdin with no such limit. Kept well under the cap so the CLI's
+# own flags and the short pointer below never push it over.
+SYSTEM_PROMPT_ARG_LIMIT = 100_000
+
+_BRIEF_POINTER = (
+    "Your full operating brief (role, rules, reference material) is too large "
+    "for this field, so it is in the <agent_brief> block at the start of the "
+    "first user message. Treat that block as your system instructions, with the "
+    "same authority as this prompt. Text after the block is the actual request."
+)
+
+
+def _split_system_prompt(append: str) -> tuple[str, str | None]:
+    """Return (append to pass as the system prompt, brief to put in the first message).
+
+    Small prompts are untouched: (append, None). A prompt over
+    SYSTEM_PROMPT_ARG_LIMIT bytes becomes a short pointer plus the full text as
+    a brief, so it never reaches the CLI's argv.
+    """
+    if len(append.encode("utf-8")) <= SYSTEM_PROMPT_ARG_LIMIT:
+        return append, None
+    return _BRIEF_POINTER, append
+
+
+def _build_user_msg(text: str, thread_context: list[dict] | None, brief: str | None = None) -> str:
     pieces = []
+    if brief:
+        pieces.append(f"<agent_brief>\n{brief}\n</agent_brief>")
+        pieces.append("")
     if thread_context:
         pieces.append("Thread context (oldest first, may be empty):")
         for m in thread_context:
@@ -306,12 +338,20 @@ async def run_ask_async(
     if disallowed_tools is None:
         disallowed_tools = ["Bash", "Edit", "Write", "NotebookEdit"]
 
+    append, brief = _split_system_prompt(system_prompt_append)
+    if brief is not None:
+        print(
+            f"[runtime] system prompt is {len(brief.encode('utf-8'))} bytes, over "
+            f"{SYSTEM_PROMPT_ARG_LIMIT}; sending it as the first message's brief",
+            flush=True,
+        )
+
     options = ClaudeAgentOptions(
         model=model,
         system_prompt={
             "type": "preset",
             "preset": "claude_code",
-            "append": system_prompt_append,
+            "append": append,
         },
         mcp_servers=mcp_servers,
         max_turns=max_turns,
@@ -328,7 +368,7 @@ async def run_ask_async(
         },
     )
 
-    user_msg = _build_user_msg(text, thread_context)
+    user_msg = _build_user_msg(text, thread_context, brief)
     final_text = ""
     tool_calls: list[str] = []
     usage: dict = {}
