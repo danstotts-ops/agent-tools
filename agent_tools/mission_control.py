@@ -585,12 +585,19 @@ def inbox_mcp_server(agent: str):
     """An in-process MCP server named ``mission-control`` with post_to_inbox
     and read_inbox, bound to ``agent``. The model never supplies the agent:
     identity comes only from this argument."""
+    from claude_agent_sdk import create_sdk_mcp_server
+
+    return create_sdk_mcp_server(name="mission-control", version="1.0.0", tools=inbox_tools(agent))
+
+
+def inbox_tools(agent: str) -> list:
+    """The two SDK tools behind ``inbox_mcp_server``, bound to ``agent``."""
     label_for(agent)  # fail fast on a bad slug at wiring time
-    from claude_agent_sdk import create_sdk_mcp_server, tool
+    from claude_agent_sdk import tool
 
     post = tool("post_to_inbox", POST_DESCRIPTION, POST_SCHEMA)(_post_handler(agent))
     read = tool("read_inbox", READ_DESCRIPTION, READ_SCHEMA)(_read_handler(agent))
-    return create_sdk_mcp_server(name="mission-control", version="1.0.0", tools=[post, read])
+    return [post, read]
 
 
 __all__ = [
