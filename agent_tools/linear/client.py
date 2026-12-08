@@ -602,25 +602,38 @@ def _create_label(name: str, team_id: str) -> str | None:
     return (((made.get("issueLabelCreate") or {}).get("issueLabel")) or {}).get("id")
 
 
+def ensure_label(name: str, *, team: str = DEFAULT_TEAM) -> dict:
+    """Return the id of the label called ``name``, creating it on ``team`` if
+    it does not exist. ``team_id`` is included whenever the team resolved, so
+    a caller filing an issue right after needs no second team lookup."""
+    try:
+        if not name or not name.strip():
+            return {"ok": False, "error": "label name is required"}
+        data = _gql(_LABEL_LOOKUP, {"team": team, "label": name})
+        teams = (data.get("teams") or {}).get("nodes", [])
+        team_id = teams[0]["id"] if teams else None
+        labels = (data.get("issueLabels") or {}).get("nodes", [])
+        if labels:
+            return {"ok": True, "label": name, "label_id": labels[0]["id"], "created": False, "team_id": team_id}
+        if not team_id:
+            return {"ok": False, "error": f"Linear team {team!r} not found"}
+        label_id = _create_label(name, team_id)
+        if not label_id:
+            return {"ok": False, "error": f"Could not create label {name}"}
+        return {"ok": True, "label": name, "label_id": label_id, "created": True, "team_id": team_id}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
 def ensure_agent_label(agent: str, *, team: str = DEFAULT_TEAM) -> dict:
     """Return the id of the ``agent:<slug>`` label, creating it on ``team``
     if it does not exist. For callers that file issues with their own client
     but still need the owner label."""
     try:
         label = label_for(agent)
-        data = _gql(_LABEL_LOOKUP, {"team": team, "label": label})
-        labels = (data.get("issueLabels") or {}).get("nodes", [])
-        if labels:
-            return {"ok": True, "label": label, "label_id": labels[0]["id"], "created": False}
-        teams = (data.get("teams") or {}).get("nodes", [])
-        if not teams:
-            return {"ok": False, "error": f"Linear team {team!r} not found"}
-        label_id = _create_label(label, teams[0]["id"])
-        if not label_id:
-            return {"ok": False, "error": f"Could not create label {label}"}
-        return {"ok": True, "label": label, "label_id": label_id, "created": True}
     except Exception as e:
         return {"ok": False, "error": str(e)}
+    return ensure_label(label, team=team)
 
 
 def open_objective(
