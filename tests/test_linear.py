@@ -276,7 +276,8 @@ def test_open_objective_unknown_team(fake):
 def test_ensure_agent_label_existing_and_created(fake):
     f = fake({"LabelLookup": {"data": {"teams": {"nodes": [{"id": "team"}]},
                                        "issueLabels": {"nodes": [{"id": "lbl"}]}}}})
-    assert linear.ensure_agent_label("seo") == {"ok": True, "label": "agent:seo", "label_id": "lbl", "created": False}
+    assert linear.ensure_agent_label("seo") == {
+        "ok": True, "label": "agent:seo", "label_id": "lbl", "created": False, "team_id": "team"}
     assert f.ops() == ["LabelLookup"]
 
     f = fake({
@@ -292,6 +293,17 @@ def test_ensure_agent_label_bad_slug_and_team(fake):
     assert linear.ensure_agent_label("Not A Slug")["ok"] is False
     fake({"LabelLookup": {"data": {"teams": {"nodes": []}, "issueLabels": {"nodes": []}}}})
     assert linear.ensure_agent_label("seo", team="NOPE")["ok"] is False
+
+
+def test_ensure_label_generic(fake):
+    f = fake({
+        "LabelLookup": {"data": {"teams": {"nodes": [{"id": "team"}]}, "issueLabels": {"nodes": []}}},
+        "LabelCreate": {"data": {"issueLabelCreate": {"success": True, "issueLabel": {"id": "mc"}}}},
+    })
+    out = linear.ensure_label("mc:inbox")
+    assert out == {"ok": True, "label": "mc:inbox", "label_id": "mc", "created": True, "team_id": "team"}
+    assert f.calls[0]["variables"]["label"] == "mc:inbox"
+    assert linear.ensure_label("  ")["ok"] is False
 
 
 # --- security: untrusted Linear text ----------------------------------------
