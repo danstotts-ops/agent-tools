@@ -38,6 +38,7 @@ agent_tools/
     mcp.py              # MCP servers, one per product: ga4_server, gsc_server, gtm_server, youtube_server
   linear/
     client.py           # Linear context bus: read_context, post_handoff, open_objective
+  mission_control.py    # Mission Control inbox bridge over Linear: post_to_inbox, read_inbox, inbox_mcp_server
   browser.py            # headless page capture (Playwright): profiles, error collector, screenshots, computed styles
 ```
 
@@ -92,6 +93,7 @@ Each MCP server reads its own credentials from env. Agents must set these in `.e
 - **Notion**: `NOTION_API_TOKEN`
 - **Drive**: `DRIVE_ACCESS_TOKEN`, `DRIVE_REFRESH_TOKEN`, `DRIVE_OAUTH_CLIENT_ID`, `DRIVE_OAUTH_CLIENT_SECRET`
 - **Linear**: preferred is `LINEAR_CLIENT_ID` + `LINEAR_CLIENT_SECRET` for the fleet's OAuth app (client credentials), so writes show as the app. Otherwise `LINEAR_API_KEY` (falls back to `COS_LINEAR_API_KEY`), and writes show as the key's owner. Optional `AGENT_LINEAR_TEAM` overrides the default team key `MAGENT`.
+- **Mission Control inbox**: `MC_INBOX=1` (or `true`, `yes`) adds the `mission-control` MCP server to every `run_ask`. Off by default. Needs `AGENT_NAME` (or `agent_name=`) and the Linear app credentials (`LINEAR_CLIENT_ID` + `LINEAR_CLIENT_SECRET`); a personal key is refused.
 
 ## What's NOT here yet
 
@@ -156,6 +158,26 @@ linear.open_objective("web", "Audit /pricing CWV", "Goal: LCP under 2.5s", reque
 ```
 
 Every call returns `{"ok": bool, ...}` and never raises. `post_handoff` skips a handoff already on the issue, and `open_objective` returns the open issue instead of filing a duplicate. Everything this module writes starts with an `<!-- agent-handoff:v1` or `<!-- agent-objective:v1` marker; a webhook that ingests Linear events must drop bodies where `linear.is_agent_generated(body)` is true.
+
+## Mission Control inbox bridge (`agent_tools.mission_control`)
+
+Mission Control listens only on 127.0.0.1 on Dan's Mac, so a deployed agent cannot call it. It files a Linear issue instead, and Mission Control polls for those issues every 2 minutes while the app runs, imports each one into Dan's inbox, and comments the outcome back. The wire contract is `docs/linear-inbox.md` in the mission-control repo (version `mc-inbox:v1`); change both sides together.
+
+Each request is one MAGENT issue labeled `agent:<slug>` and `mc:inbox`, titled with the item title, plus one comment the app writes right after it. Anyone in the workspace can edit an issue's description and labels, so neither carries data: the description is one human sentence, and the request lives in the comment, which only its author can edit. That comment is the `<!-- mc-inbox-request:v1 -->` marker line and a fenced `json` block holding `agent` and the item; Mission Control reads only the first app-written request comment and takes the agent from it. In the block `<`, `>` and backticks are written as `\u` escapes, so the text round-trips exactly and still cannot close the fence or forge a marker. If the comment fails, the issue is canceled and the call raises. Mission Control answers with comments that start with `<!-- mc-inbox-imported:v1 -->`, `<!-- mc-inbox-refused:v1 -->` or `<!-- mc-inbox-resolution:v1 action=<action> -->`.
+
+```python
+from agent_tools import mission_control as mc
+
+mc.post_to_inbox("web-agent", "question", "Ship the /pricing hero variant B?",
+                 "B lifted CTR from 2.1% to 2.5% over 14 days.", kr_slug="none",
+                 blocking=False, default_answer="Ship B")      # {"ok": True, "identifier": "MAGENT-123", "url": ...}
+
+mc.read_inbox("web-agent")    # [{"identifier", "url", "title", "kind", "status", ...}], newest first
+```
+
+Field limits match Mission Control's `inboxPostShape`: `kind` is notify, question or review; `title` 5 to 140 characters; `body` 1 to 4000; `kr_slug` up to 80; `blocking` and `default_answer` (up to 1000) on questions only; `deadline` up to 40; `if_nothing` up to 300; `red` a boolean. A bad argument raises `InboxValidationError` before any network call, and an agent gets 10 posts per rolling hour per process (`InboxRateLimitError` after that). `read_inbox` reports `pending`, `imported`, `resolved` (with `action`, `text`, `resolved_at`) or `refused` (with `reason`). Only comments written by the app itself count, for ownership and for status: a marker typed by a person or another integration changes nothing. Both calls refuse to run unless the Linear client is in app mode (`LINEAR_CLIENT_ID` + `LINEAR_CLIENT_SECRET`), because Mission Control refuses any `mc:inbox` issue the app did not create; a personal `LINEAR_API_KEY` raises `InboxAuthError`.
+
+In the runtime, set `MC_INBOX=1` on a service and `run_ask` adds `inbox_mcp_server(agent_name)` as the `mission-control` server, with `post_to_inbox` and `read_inbox` tools. The agent comes from `agent_name` or `AGENT_NAME`, never from the model, and a server the caller already named `mission-control` is left alone. Bumping the pin changes nothing until the variable is set. Imports happen only while Mission Control is running, so a request posted while the Mac sleeps waits in Linear.
 
 ## Browser capture (`agent_tools.browser`)
 

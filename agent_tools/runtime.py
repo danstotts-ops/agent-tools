@@ -257,6 +257,31 @@ def _emit_cost_telemetry(
         traceback.print_exc()
 
 
+_TRUTHY = {"1", "true", "yes"}
+
+
+def _with_inbox_server(mcp_servers: dict[str, Any], agent_name: str | None) -> dict[str, Any]:
+    """Add the Mission Control inbox bridge when MC_INBOX is truthy.
+
+    Off by default. Needs an agent identity (agent_name, else AGENT_NAME), and
+    never replaces a ``mission-control`` server the caller already passed.
+    The import is lazy and any failure is logged and skipped, so the bridge
+    can never break a run. Returns a new dict; the caller's is not mutated.
+    """
+    if (os.environ.get("MC_INBOX") or "").strip().lower() not in _TRUTHY:
+        return mcp_servers
+    name = agent_name or os.environ.get("AGENT_NAME")
+    if not name or "mission-control" in (mcp_servers or {}):
+        return mcp_servers
+    try:
+        from .mission_control import inbox_mcp_server
+
+        return {**(mcp_servers or {}), "mission-control": inbox_mcp_server(name)}
+    except Exception as e:
+        print(f"[runtime] MC_INBOX set but the inbox bridge did not load: {e}", flush=True)
+        return mcp_servers
+
+
 async def run_ask_async(
     *,
     text: str,
@@ -339,6 +364,8 @@ async def run_ask_async(
     system_prompt: dict[str, Any] = {"type": "preset", "preset": "claude_code"}
     if prompt_file is None:
         system_prompt["append"] = system_prompt_append
+
+    mcp_servers = _with_inbox_server(mcp_servers, agent_name)
 
     options = ClaudeAgentOptions(
         model=model,
